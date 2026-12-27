@@ -10,6 +10,7 @@ import re
 from datetime import datetime
 from suql.postgresql_connection import execute_sql as execute_sql_direct
 from ingestion_tools import oracle_to_postgres_type
+from csv_io import array_literal, copy_frame, iter_csv_chunks
 from io import StringIO
 import stat
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -551,7 +552,7 @@ def process_csv(
         else:
             special_processing_fcn = csv_filepath_or_dict["special_processing_fcn"]
     else:
-        special_processing_fcn = lambda x:x
+        special_processing_fcn = None
         
     # now, if there are pre-declared ENUM values, find them
     create_table_command_sql = create_table_command # for ENUM declarations, we do not include them in the look up table
@@ -560,7 +561,7 @@ def process_csv(
     # if pre_declared_enums is present, then we have no choice but to read in the whole file
     if pre_declared_enums:
         # if df constructed directly from csv, then no need to read from csv again
-        if "special_processing_fcn" in csv_filepath_or_dict:
+        if special_processing_fcn is not None:
             with open(csv_filepath, 'r') as file:
                 data = special_processing_fcn(file.read())
                 data_path = StringIO(data)
@@ -622,131 +623,27 @@ def process_csv(
         )
         cur = conn.cursor()
         
-        def count_lines_with_wc(file_path):
-            result = subprocess.run(['wc', '-l', file_path], stdout=subprocess.PIPE, text=True)
-            return int(result.stdout.split()[0])
+        columns = [name for name, _ in ordered_headers]
+        with open(data_path, encoding="utf-8-sig", newline="") as file, tqdm(unit="rows") as pbar:
+            chunks = iter_csv_chunks(
+                file, chunk_size, has_header, special_processing_fcn, delimiter=delimiter,
+                names=columns, quotechar=quotechar,
+                converters=converters, dtype=dtype, keep_default_na=False, index_col=False,
+            )
+            previous = int(bool(has_header))
+            for chunk in chunks:
+                try:
+                    copy_frame(cur, table_name, chunk)
+                except psycopg2.Error as exc:
+                    # COPY reports a record number within the current chunk.
+                    match = re.search(r'line (\d+)', str(exc))
+                    if match:
+                        row = previous + int(match.group(1))
+                        print(f"Error copying CSV record {row} from {data_path}")
+                    raise
+                previous += len(chunk)
+                pbar.update(len(chunk))
 
-        with tqdm(total=count_lines_with_wc(data_path)) as pbar:
-            with open(data_path, 'r') as file:
-                # Skip header row if has_header is True
-                first_chunk = True
-                cumulative_line_count = 0
-                if has_header:
-                    next(file)  # Skip the header line
-                    pbar.update(1)  # Update progress bar for the skipped line
-                    cumulative_line_count = 1  # Start counting after header
-                
-                while True:
-                    lines = []
-                    try:
-                        # Try to read up to chunk_size lines from the file
-                        for _ in range(chunk_size):
-                            lines.append(next(file))
-                    except StopIteration:
-                        pass
-                    
-                    if not lines:
-                        break  # Exit the loop if there are no more lines to process
-                    
-                    # Capture the starting line number for this chunk in the original CSV
-                    chunk_start_line = cumulative_line_count + 1
-                    
-                    # Apply special processing function to the chunk
-                    processed_data = special_processing_fcn("".join(lines))
-                    data_buffer = StringIO(processed_data)
-                    columns = list(map(lambda x:x[0], ordered_headers))
-                    
-                    if not quotechar:
-                        chunk = pd.read_csv(
-                            data_buffer,
-                            delimiter=delimiter,
-                            header=None,
-                            names=columns,
-                            quoting=csv.QUOTE_NONE,
-                            converters=converters,
-                            dtype=dtype,
-                            keep_default_na=False,
-                            index_col=False,
-                        )
-                    else:
-                        chunk = pd.read_csv(
-                            data_buffer,
-                            delimiter=delimiter,
-                            header=None,
-                            names=columns,
-                            quotechar=quotechar,
-                            converters=converters,
-                            dtype=dtype,
-                            keep_default_na=False,
-                            index_col=False,
-                        )
-
-                    
-                    for col_name, col_type in ordered_headers:
-                        if col_type.strip().endswith("[]"):
-                            # turn the list into a string
-                            # the string is simply {val1,val2} (no quotes)
-                            # the only thing that needs to be escaped are the commas, which are escaped with "\\\\"
-                            df[col_name] = df[col_name].apply(lambda x: '{' + ','.join(item.replace(",", "\\\\,") for item in (x)) + '}')
-                    
-                    output = StringIO()
-                    sep = '\x1F'  # Unit Separator
-                    if quotechar:
-                        chunk.to_csv(output, sep=sep, quoting=csv.QUOTE_MINIMAL, header=False, index=False, escapechar='\\')
-                    else:
-                        chunk.to_csv(output, sep=sep, quoting=csv.QUOTE_NONE, header=False, index=False, escapechar='\\')
-                    output.seek(0)
-                    try:
-                        cur.copy_from(output, table_name, sep=sep, null='')
-                    except Exception as e:
-                        print(f"Error during copy operation: {str(e)}")
-                        
-                        # Extract line number from the error message if available
-                        error_str = str(e)
-                        line_match = re.search(r'line (\d+)', error_str)
-                        column_match = re.search(r'column (\w+)', error_str)
-                        
-                        # Get original data for debugging
-                        output.seek(0)
-                        problem_data = output.getvalue().splitlines()
-                        
-                        if line_match:
-                            # Get the specific line number from the COPY operation error
-                            error_line_num = int(line_match.group(1))
-                            
-                            # Calculate the original CSV line number
-                            original_csv_line = chunk_start_line + error_line_num - 1
-                            print(f"Error at line {original_csv_line} in the original CSV file")
-                            
-                            # Show the actual data line that caused the error
-                            if error_line_num <= len(problem_data):
-                                chunk_line_num = error_line_num - 1  # Adjust for 0-based indexing
-                                print(f"Problematic line {error_line_num} in current chunk:")
-                                print(problem_data[chunk_line_num])
-                                
-                                # Also display the row as structured data
-                                if column_match:
-                                    column_name = column_match.group(1)
-                                    print(f"Problem column: {column_name}")
-                                    row_values = problem_data[chunk_line_num].split(sep)
-                                    if len(row_values) == len(columns):
-                                        print("Row data by column:")
-                                        for i, (col, val) in enumerate(zip(columns, row_values)):
-                                            print(f"  {col}: '{val}'")
-                            else:
-                                print(f"Error line {error_line_num} is beyond the current chunk size.")
-                        else:
-                            # If we can't extract the specific line, show the first few lines
-                            print(f"First few lines of the problematic chunk:")
-                            for i, line in enumerate(problem_data[:5]):
-                                print(f"Line {i+1}: {line}")
-                        
-                        raise
-                    
-                    # Update the cumulative line count for the next chunk
-                    cumulative_line_count += len(lines)
-                    pbar.update(len(lines))
-        
         cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO select_user;")
         conn.commit()
         conn.close()
@@ -849,11 +746,8 @@ def create_table_for_df(
 
     for col_name, col_type in ordered_headers:
         if col_type.strip().endswith("[]"):
-            # turn the list into a string
-            # the string is simply {val1,val2} (no quotes)
-            # the only thing that needs to be escaped are the commas, which are escaped with "\\\\"
-            df[col_name] = df[col_name].apply(lambda x: '{' + ','.join(item.replace(",", "\\\\,") for item in (x)) + '}')
-    
+            df[col_name] = df[col_name].apply(array_literal)
+
     execute_sql_direct(f'DROP TABLE IF EXISTS "{table_name}"', database, user="creator_role", password="creator_role", commit_in_lieu_fetch=True)
 
     execute_sql_direct(create_table_cmd, database, user="creator_role", password="creator_role", commit_in_lieu_fetch=True)
@@ -868,11 +762,7 @@ def create_table_for_df(
     )
     cur = conn.cursor()
     
-    output = StringIO()
-    df.to_csv(output, sep='|', quoting=csv.QUOTE_MINIMAL, header=False, index=False)
-    output.seek(0)
-    
-    cur.copy_from(output, table_name, sep='|', null='')
+    copy_frame(cur, table_name, df)
     cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO select_user;")
     
     conn.commit()
